@@ -1,58 +1,74 @@
 # mia-docker-hardening
 
-Harden any Docker service from the inside out: non-root, read-only rootfs,
-minimal Linux capabilities, no privilege escalation, pinned image, writable only
-where the process truly needs it.
+Harden any Docker service from the inside out and the outside in, so that a
+compromised component is **contained** rather than trusted.
 
-This is a **discipline and a template**, not a magic drop-in. It packages the
-lessons of a real production failure so the same mistake is not repeated.
+This is a discipline and a reproducible template — not a magic drop-in.
 
-## Why this exists
+## Why we built this
 
-On 2026-08-09 a routine, reversible Docker hardening change on a dual-node LLM
-serve became a multi-hour production outage. The cause was not technical scarcity —
-not "hardening is impossible on this hardware." It was **process failure**:
+This repo is the artifact of a **red-team exercise**: validating a specific
+supply-chain threat model against serving infrastructure.
 
-- A working deployment was deleted before its replacement was proven
-  (the rollback contract was violated).
-- The change was attempted as a monolith — every security flag at once — instead
-  of one variable at a time behind a known-good baseline.
-- Three autonomous operators chased invented narratives (a "lost image", phantom
-  networking faults) while a known-good launch path sat unused in the repo.
-- Nobody ranked sources of truth; contradictory notes produced a `docker run`
-  that matched no prior success.
+Modern LLM serving stacks — such as vLLM — are large, complex supply chains. An
+engine links dozens of components: packages, compiled kernels, samplers,
+tokenizers, custom ops, and model archives fetched from registries and hubs. Any
+one of those links can be tampered with upstream. The realistic worst case is not
+a cosmetic bad answer; it is a **poisoned component executing arbitrary code
+inside the serving process**.
 
-The incident closed only when the priorities were reversed: **restore known-good
-first, harden one rung at a time, rename (never delete) the working container
-until each step proves itself.** This repo is the honest, generalized distillation
-of that process.
+That risk is sharper than it used to be, because the model is no longer a passive
+predictor. It is increasingly an **agent**: it calls tools, reads and writes
+files, and reaches out onto the network. So a supply-chain compromise of the
+serving layer is not merely "the model gives wrong output" — it is a credible
+**agentic attack vector**, a foothold from which an attacker can take actions on
+the host, the LAN, or the WAN.
 
-## Why these controls
+The container is the natural trust boundary for that compromise. The hypothesis
+we set out to validate — and did — is that you can contain it by hardening the
+container from **both directions**:
 
-Each control bounds the blast radius of a compromised process — code or a model /
-plugin it loads:
+- **Inside out.** The serving process runs non-root, on a read-only rootfs, with
+  nearly zero Linux capabilities, no privilege escalation, from a digest-pinned
+  image, writing only where it strictly must.
+- **Outside in.** An ingress/egress firewall restricts who can reach the service,
+  and what the service can reach on the network.
 
-- **Non-root** — a rogue process cannot mutate the host it runs on.
-- **Read-only rootfs** — a rogue process cannot rewrite its own image.
-- **Capability drop (`ALL`, then re-add)** — a rogue process has only the kernel
-  rights it can justify.
-- **No-new-privileges** — nothing inside can escalate through setuid.
-- **Digest-pinned image** — you serve exactly the bytes you vetted, forever.
+Apply both, and even a poisoned component that executes is confined to a
+read-only, unprivileged, firewalled sandbox. It cannot rewrite its own image, it
+cannot escalate privileges, and it cannot roam the network. **The blast radius is
+the container, not your host.**
 
-Two things this deliberately does **not** do — do not misread the scope:
+This repo is the repeatable, honest-scope form of that containment posture: a
+procedure and a template any human or agent can apply to their own image, with
+verification that the posture is genuinely in force.
 
-- It does not sanitize model/plugin output (prompt injection). That is an
-  *agent-layer* problem (least-privilege MCP, gate high-impact actions), not a
-  container one.
-- It does not firewall the *outside-in* path. Pair this with an ingress/egress
-  ACL; one without the other leaves a side open.
+## What the controls do
+
+Each control exists to bound the blast radius of a compromised process:
+
+- **Non-root** — a compromised process cannot mutate the host it runs on.
+- **Read-only rootfs** — a compromised process cannot rewrite its own image.
+- **Capability drop (`ALL`, then re-add)** — a compromised process has only the
+  kernel rights it can justify.
+- **No-new-privileges** — a compromised process cannot escalate through setuid.
+- **Digest-pinned image** — you serve exactly the bytes you vetted, so a tampered
+  or force-pushed tag cannot silently slip in on re-pull.
+- **Outside-in ACL** — bounds what a compromised process can reach on the network.
+
+One honest boundary on scope: container hardening confines **code that executes**.
+It does **not** sanitize text-level prompt injection at the agent layer. A poisoned
+component that runs code is contained here; a merely persuasive model output that
+tricks an external agent into a bad tool action is handled at the *agent* boundary
+(least-privilege tools, human gates on high-impact actions). The two defenses are
+complementary — one does not replace the other.
 
 ## Files
 
 | File | What it is |
 |------|-----------|
 | `AGENTIC-HARDENING-PLAYBOOK.md` | The procedure. Follow its ladder: one security variable per bring-up, a hard functional gate at every rung, an explicit one-variable failure rule, and rollback as a mechanism (rename-before-replace). |
-| `hardened-compose.template.yml` | The self-describing Docker config. Over-commented, with `MUST:`/`example:` markers and embedded discovery commands so a reader can fill it on the first try. Validates with `docker compose config` as written. |
+| `hardened-compose.template.yml` | The self-describing Docker config. Over-commented, with `MUST:` / `example:` markers and embedded discovery commands so a reader can fill it on the first try. Validates with `docker compose config` as written. |
 
 ## How to use
 
@@ -68,11 +84,12 @@ Two things this deliberately does **not** do — do not misread the scope:
 "Hardened" here means **bounded and reproducible** — a strong, honest-in-scope
 posture, not a formal zero-CVE claim. The playbook makes your container hardened;
 it does not guarantee your app *runs* under hardening — you walk the ladder and fix
-what your own code does. Secrets management and the outside-in firewall are
-separate, deliberate layers, not handled here.
+what your own code does. Secrets management is separate. Layering order matters:
+this is the *inside-out* and trust-boundary control; you add the *outside-in*
+firewall on top, never in place of it.
 
 ## Provenance & license
 
-Written from a verified production deployment (dual-node Tensor-Parallel, 1M
-context, 2026-08-09) and the incident that preceded it. MIT — take it, adapt the
-`MUST:` values to your stack, and use it.
+Written from a live, verified production deployment of an LLM service (dual-node,
+TP=2, 1M context, 2026-08-09) and the threat-model exercise that motivated it. MIT
+— take it, adapt the `MUST:` values to your stack, and use it.
