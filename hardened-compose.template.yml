@@ -1,0 +1,135 @@
+# =============================================================================
+# HARDENED DOCKER COMPOSE TEMPLATE — inside-out container hardening
+# =============================================================================
+#
+# This is a SELF-DESCRIBING TEMPLATE. It is NOT a universal drop-in that works
+# everywhere. Copy it, fill every `MUST:` / `example:` value with your own, and
+# keep the header only as long as you want the guidance (delete before publish).
+#
+# Purpose: run a containerized service HARDENED FROM THE INSIDE OUT — non-root,
+# read-only rootfs, minimal Linux capabilities, no privilege escalation, pinned
+# image, and only the writable scratch the process truly needs. This contains
+# the blast radius if the app (or a model/plugin it loads) goes rogue: damage
+# stays inside the Docker boundary instead of reaching the host, LAN, or WAN.
+#
+# This is the *inside-out* half. Pair it with an outside-in ingress/egress
+# firewall (e.g. a DOCKER-USER ACL restricting who can reach the published
+# ports and what the container can reach outbound). One without the other
+# leaves a side open.
+#
+# Two attack classes — do not conflate them:
+#   (A) Code/supply-chain compromise in your process -> THIS compose contains it.
+#   (B) Bad "model output" / prompt injection         -> contains in the AGENT
+#        layer (least-privilege MCP / gate high-impact tool actions), NOT here.
+# A compromised process cannot open its own sockets; only code you trust can.
+# This file bounds what a rogue process can reach. It does not sanitize data.
+#
+# -----------------------------------------------------------------------------
+# HOW TO FILL ME (read each MUST before copying):
+#   1. An LLM or a human CAN fill every placeholder and succeed first try — each
+#      MUST: comment tells you exactly how to discover the value.
+#   2. Use a REAL user defined in the image. A bare numeric --user with no
+#      /etc/passwd entry crashes apps that call getpass/getpwuid.
+#   3. Pin the image digest. Tags are force-pushable; a re-pull can silently
+#      change what you serve (this caused a real multi-hour outage).
+#   4. The template VALIDATES with `docker compose config` as written. Only the
+#      values in MUST:/example: comments are meant to change.
+# =============================================================================
+
+services:
+  # Rename to your service, e.g. app, server, engine.
+  service:
+    # --- MUST: pin your image by digest (never :latest for hardened work) ---
+    # Discover the digest:  docker image inspect <image>:<tag> --format \
+    #   '{{json .RepoDigests}}'
+    # Replace only the digest value; keep this form:
+    image: your-registry.example/your-image@sha256:REPLACE_WITH_DIGEST
+
+    # --- MUST: a REAL non-root user that exists in the image ---
+    # Non-root is the single highest-value control. Do NOT run as root (uid 0).
+    # Find the image's shipped user:  docker run --rm --entrypoint sh <img> -c 'id'
+    # If the image ships no suitable user, build a derived image that useradds
+    # one (a bare numeric-uid run crashes apps calling getpass.getpwuid).
+    user: "2000:0"        # example: <uid>:<gid>. Adjust MUST to your image.
+
+    # --- Read-only rootfs: the container cannot write its own filesystem ---
+    read_only: true
+
+    # --- Drop every capability; re-add only what your process provable needs ---
+    cap_drop:
+      - ALL
+    # The two below are the MAXIMUM most ML/IB serving needs. For a plain app,
+    # try an empty cap_add first ("NONE is cleanest"); add back only what you
+    # can justify and prove.
+    cap_add:
+      - SYS_NICE     # optional: scheduler hints used by some ML engines
+      - IPC_LOCK     # ONLY if you use RDMA/InfiniBand (mlock buffer pinning)
+
+    # --- No privilege escalation from here ---
+    security_opt:
+      - "no-new-privileges:true"
+
+    # --- MUST: writable scratch and writable $HOME (read_only demands these) ---
+    # read_only makes $HOME and temp/JIT dirs unwritable. Provide BOTH:
+    #   (1) tmpfs for scratch: `exec` is REQUIRED for JIT engines that dlopen
+    #       compiled .so out of /tmp (Docker tmpfs is noexec by default ->
+    #       "failed to map segment from shared object"). Keep exec.
+    #   (2) a persistent bind for the WHOLE $HOME, NOT a subdir (partial shadow
+    #       fails on the next dot-dir).
+    # Create + own the host home dir first (example user 2000):
+    #   mkdir -p /var/lib/service-home && sudo chown -R 2000:0 /var/lib/service-home
+    tmpfs:
+      - /tmp:rw,exec,size=8g,mode=1777
+    volumes:
+      - /var/lib/service-home:/home/app:rw      # writable $HOME shadow (rw)
+      - /srv/your-data:/data:ro                 # read-only data (see below)
+
+    # --- MUST: read-only data binds (models, seeds, config) ---
+    # Mount app data read-only so a rogue process cannot corrupt it.
+    # A bind source MUST contain a slash (a bare name is a named volume and must
+    # be declared under a top-level `volumes:` key). /srv/your-data is an example.
+    # (The :ro entry above is where your real data mount goes.)
+
+    # --- MUST: GPU / device passthrough ---
+    # GPU apps: use gpus (nvidia-container-toolkit ONLY injects devices on
+    # --gpus, so never rely on --privileged for CUDA):
+    gpus: all
+    # InfiniBand (multi-node ML): also pass the device through, uncomment:
+    # devices:
+    #   - /dev/infiniband:/dev/infiniband
+
+    # --- Networking ---
+    # Default bridge is fine for single-node; you MUST publish your port or the
+    # container answers connection-refused even when "Up". Bridge also lets your
+    # outside-in DOCKER-USER ACL apply.
+    ports:
+      - "8080:80"        # example: <hostport>:<containerport> — replace both.
+    # Multi-node ML over RoCE/IB needs host networking (bridge breaks the fabric
+    # path). If so, comment out `ports:` and use:
+    # network_mode: host
+
+    # --- Runtime ---
+    restart: unless-stopped
+    shm_size: 1g         # example: raise if your app needs large /dev/shm.
+
+    # --- Environment ---
+    # Point the app at the writable home; add only what YOUR app needs.
+    # HF/Transformers lines are ML-engine offline hints (examples) — remove if
+    # your stack is not Hugging Face.
+    environment:
+      HOME: /home/app
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+
+# =============================================================================
+# WHAT THIS TEMPLATE DOES NOT COVER (read so scope is never misread):
+#   - Does NOT sanitize model/plugin output (that is the agent layer).
+#   - Does NOT configure the outside-in firewall / egress ACL.
+#   - Does NOT guarantee the app RUNS — only that it runs HARDENED. If a
+#     hardened flag breaks your app, follow the one-variable ladder in the
+#     playbook; do not silently revert to --privileged.
+#   - Does NOT provide secrets management. Inject secrets via env / a secret
+#     store, never baked into the image.
+#   - /tmp size, writable-home location, ports, and image MUST be tuned to your
+#     app, not copied blindly.
+# =============================================================================
